@@ -31,7 +31,7 @@ jobs:
       PARASOL_TEST_DB_USER: parasol_verify
       PARASOL_TEST_DB_PASSWORD: local-ci-fixture
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6.0.3
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
