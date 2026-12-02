@@ -25,10 +25,14 @@ docker compose up --build -d
 
 ### 方案 B：直接运行，访问宿主机或内网接口更方便
 
-安装 Java 21、Maven 3.9、Node 22.12+ 和 MySQL 8.4。先在 MySQL 建立 `parasol` 数据库，使用仅对该库有迁移与读写权限的账号。生产凭据不要写入 Git。Spring 启动时由 Flyway 创建应用表。
+安装 Java 21、Maven 3.9、Node 22.12+ 和 MySQL 8.4。先在 MySQL 建立 `parasol_test` 数据库，使用对该库有迁移与读写权限的账号。生产凭据不要写入 Git。Spring 启动时由 Flyway 创建应用表。
+
+本机复用 VA 的 MySQL，连接信息保存在项目根目录的 `local.yml` 中。从项目根目录或 `backend` 目录启动时会自动读取，无需额外启动参数。该文件已被 Git 忽略，不提交实际连接信息。
+
+没有 `local.yml` 时，可通过以下环境变量指定连接；已配置该文件时，直接执行下方构建和启动命令即可。
 
 ```powershell
-$env:PARASOL_DB_URL = 'jdbc:mysql://127.0.0.1:3306/parasol'
+$env:PARASOL_DB_URL = 'jdbc:mysql://127.0.0.1:3306/parasol_test'
 $env:PARASOL_DB_USER = 'parasol'
 $env:PARASOL_DB_PASSWORD = '<本地数据库密码>'
 $env:PARASOL_ALLOWED_ORIGINS = 'http://127.0.0.1:8080,http://127.0.0.1:9000'
@@ -42,7 +46,7 @@ mvn -f backend/pom.xml verify
 java -jar backend/target/parasol-test-0.1.0-SNAPSHOT.jar
 ```
 
-也可通过私有的 Spring 外部配置文件设置 `spring.datasource.url`、`username`、`password` 与 `parasol.allowed-origins`，启动时用 `--spring.config.additional-location=file:./local.yml` 指定。不要提交私有文件。
+`local.yml` 使用标准 Spring 配置项 `spring.datasource.url`、`username`、`password` 与 `parasol.allowed-origins`。如需使用其他私有文件，启动时用 `--spring.config.additional-location=file:./文件名.yml` 指定。不要提交私有文件。
 
 若使用开发模式，先启动 Spring 后端，再在 `frontend` 下运行 `npm run dev`。它用 Vite 将 `/api` 代理到本机 8080。
 

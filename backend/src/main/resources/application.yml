@@ -6,8 +6,13 @@ server:
 spring:
   application:
     name: parasol-test
+  config:
+    # 从项目根目录或 backend 目录启动时，读取同一份本地私有配置。
+    import:
+      - optional:file:../local.yml
+      - optional:file:./local.yml
   datasource:
-    url: ${PARASOL_DB_URL:jdbc:mysql://127.0.0.1:3306/parasol}
+    url: ${PARASOL_DB_URL:jdbc:mysql://127.0.0.1:3306/parasol_test}
     username: ${PARASOL_DB_USER:parasol}
     password: ${PARASOL_DB_PASSWORD:}
   flyway:
