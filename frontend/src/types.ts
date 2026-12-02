@@ -53,6 +53,21 @@ export type Project = {
 
 export type Status = 'QUEUED' | 'RUNNING' | 'SUCCEEDED' | 'FAILED' | 'SKIPPED'
 
+export type RequestSnapshot = {
+  method: string
+  url: string
+  headers: Record<string, string[]>
+  body: string
+}
+
+export type ResponseSnapshot = {
+  headers: Record<string, string[]>
+  body: string
+  bodyEncoding: 'text' | 'base64'
+}
+
+export type InputValue = InputBinding & { value: string }
+
 export type Step = {
   nodeId: string
   name: string
@@ -61,6 +76,12 @@ export type Step = {
   durationMs: number | null
   error: string | null
   exports: string[]
+  // 旧运行没有传输快照，不能用当前接口配置补成当时的请求。
+  expectedStatus?: number | null
+  request?: RequestSnapshot | null
+  response?: ResponseSnapshot | null
+  inputs?: InputValue[] | null
+  outputs?: StringMap | null
 }
 
 export type Run = {

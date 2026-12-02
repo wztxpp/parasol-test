@@ -1,5 +1,6 @@
 package dev.parasol.runner;
 
+import dev.parasol.model.RunModels.RequestSnapshot;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -17,6 +18,7 @@ import java.util.concurrent.Flow;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.Consumer;
 
 /**
  * 发送测试节点的单个 HTTP 请求，只允许已配置的固定来源，不跟随重定向。
@@ -111,19 +113,24 @@ final class RequestTransport {
     }
 
     /**
-     * 供执行器发送当前节点的单次请求，上限内读取响应；不持久化请求或响应正文。
+     * 供执行器发送当前节点的单次请求，在发送边界发布请求快照并有界读取响应。
      * @param origin 已授权的实例来源
      * @param method 接口定义的 HTTP 方法
      * @param path 变量替换后的根相对路径
      * @param headers 模板和前置脚本生成的请求头
      * @param body 变量替换后的请求正文，空串表示不带正文
      * @param remainingNanos 整条用例剩余的纳秒预算，上限仍受单次请求超时约束
+     * @param requestReady 接收通过校验且即将提交给客户端的不可变请求快照
      * @return 节点判定 HTTP 状态及导出 JSON 字段所需的临时响应
      * @throws InterruptedException 运行线程取消或停止时立即交还给执行器
      */
     HttpResponse<byte[]> send(
-        URI origin, String method, String path, Map<String, String> headers, String body, long remainingNanos
+        URI origin, String method, String path, Map<String, String> headers, String body, long remainingNanos,
+        Consumer<RequestSnapshot> requestReady
     ) throws InterruptedException {
+        // 从入口开始扣减整条用例预算，校验和同步保存请求快照的耗时同样计入。
+        long enteredAtNanos = System.nanoTime();
+
         // 先核对地址和正文限制，不在网络请求消耗完预算后才检查。
         URI target = resolvePath(origin, path);
         byte[] requestBody = body.getBytes(StandardCharsets.UTF_8);
@@ -131,12 +138,11 @@ final class RequestTransport {
             throw new RunFailure("请求正文超过 256 KiB");
         }
 
-        // 运行剩余预算小于单请求限额时，网络层沿用较短的时限。
-        Duration timeout = Duration.ofNanos(Math.min(remainingNanos, REQUEST_TIMEOUT.toNanos()));
-        if (timeout.isZero() || timeout.isNegative()) {
+        // 已经耗尽用例预算时不再准备请求；真正的网络超时在快照保存之后设置。
+        if (remainingNanos - (System.nanoTime() - enteredAtNanos) <= 0) {
             throw new RunFailure("测试用例运行超时");
         }
-        HttpRequest.Builder requestBuilder = HttpRequest.newBuilder(target).timeout(timeout);
+        HttpRequest.Builder requestBuilder = HttpRequest.newBuilder(target);
         try {
             // 只让 HTTP 客户端维护目标、连接和传输正文相关的协议头。
             int headerChars = 0;
@@ -166,12 +172,34 @@ final class RequestTransport {
             throw new RunFailure("HTTP 方法或请求头格式无效");
         }
 
+        // 从最终请求对象生成快照；发送前的校验失败不会伪造已准备好的请求。
+        HttpRequest request = requestBuilder.build();
+        String transmittedBody = new String(requestBody, StandardCharsets.UTF_8);
+        requestReady.accept(new RequestSnapshot(
+            request.method(), request.uri().toString(), request.headers().map(), transmittedBody
+        ));
+
+        // 快照保存可能等待数据库；扣除全部准备耗时，预算耗尽时绝不发出请求。
+        long sendingAtNanos = System.nanoTime();
+        long availableNanos = remainingNanos - (sendingAtNanos - enteredAtNanos);
+        if (availableNanos <= 0) {
+            throw new RunFailure("测试用例运行超时");
+        }
+        // 客户端与同步等待共用更新后的时限，且仍不超过单请求限制。
+        long timeoutNanos = Math.min(availableNanos, REQUEST_TIMEOUT.toNanos());
+        request = requestBuilder.timeout(Duration.ofNanos(timeoutNanos)).build();
+
         // 等待整个有界响应而非仅等待响应头；超时或中断时取消原请求。
         Future<HttpResponse<byte[]>> response = httpClient.sendAsync(
-            requestBuilder.build(), responseInfo -> new BoundedBodySubscriber()
+            request, responseInfo -> new BoundedBodySubscriber()
         );
         try {
-            return response.get(timeout.toNanos(), TimeUnit.NANOSECONDS);
+            // 提交异步请求也消耗同一预算，不能在等待阶段重新获得完整超时时长。
+            long waitNanos = timeoutNanos - (System.nanoTime() - sendingAtNanos);
+            if (waitNanos <= 0) {
+                throw new TimeoutException();
+            }
+            return response.get(waitNanos, TimeUnit.NANOSECONDS);
         } catch (TimeoutException exception) {
             response.cancel(true);
             throw new RunFailure("HTTP 请求超时");

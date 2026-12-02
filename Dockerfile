@@ -17,5 +17,5 @@ WORKDIR /app
 RUN groupadd --system parasol && useradd --system --gid parasol parasol
 COPY --from=backend-build /app/backend/target/parasol-test-0.1.0-SNAPSHOT.jar parasol.jar
 USER parasol
-EXPOSE 8080
+EXPOSE 18083
 ENTRYPOINT ["java", "-jar", "/app/parasol.jar"]

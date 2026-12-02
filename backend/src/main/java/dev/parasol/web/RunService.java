@@ -66,11 +66,15 @@ public class RunService {
 
         // 先保存排队记录，再让后台逐次保存进度。
         List<Step> steps = testCase.nodes().stream()
-            .map(node -> new Step(node.id(), node.name(), Status.QUEUED, null, null, null, List.of()))
+            .map(node -> new Step(node.id(), node.name(), Status.QUEUED, null, null, null, List.of(),
+                node.expectedStatus(), null, null, null, null))
             .toList();
         Run run = new Run(UUID.randomUUID().toString(), project.id(), instance.id(), instance.name(),
             Status.QUEUED, TIMESTAMP.format(Instant.now()), null, steps, null);
-        workbenchStore.insertRun(run);
+        // 项目可能在读取快照后被删除；未持久化的任务不能提交到执行器。
+        if (!workbenchStore.insertRun(run)) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "项目已删除，无法启动运行");
+        }
         try {
             // 提交只表示入队；最终执行结果由历史状态报告。
             runExecutor.execute(() -> execute(project, instance, run));
@@ -108,10 +112,14 @@ public class RunService {
         // 未开始的节点标为跳过，正在运行的节点可能有外部副作用。
         List<Step> steps = run.steps().stream().map(step -> {
             if (step.status() == Status.QUEUED) {
-                return new Step(step.nodeId(), step.name(), Status.SKIPPED, null, null, null, List.of());
+                return new Step(step.nodeId(), step.name(), Status.SKIPPED, null, null, null, List.of(),
+                    step.expectedStatus(), step.request(), step.response(), step.inputs(), step.outputs());
             }
             if (step.status() == Status.RUNNING) {
-                return new Step(step.nodeId(), step.name(), Status.FAILED, null, null, reason, List.of());
+                // 中止只改变结果，保留停机前已经发布的 HTTP 和传值证据。
+                return new Step(step.nodeId(), step.name(), Status.FAILED, step.httpStatus(), step.durationMs(),
+                    reason, step.exports(), step.expectedStatus(), step.request(), step.response(),
+                    step.inputs(), step.outputs());
             }
             return step;
         }).toList();

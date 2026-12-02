@@ -9,12 +9,20 @@ import java.util.List;
 import java.util.Optional;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Repository;
+import org.springframework.transaction.annotation.Transactional;
 
 /**
  * 使用参数化 SQL 保存项目及运行快照；两者不共享版本和更新事务。
  */
 @Repository
 public class WorkbenchStore {
+
+    /**
+     * 项目删除的数据库结果，由 HTTP 入口转换为对应响应。
+     */
+    public enum ProjectDeleteResult {
+        DELETED, NOT_FOUND, REVISION_CONFLICT, ACTIVE_RUNS
+    }
 
     @Resource
     private JdbcClient jdbcClient;
@@ -73,10 +81,57 @@ public class WorkbenchStore {
     }
 
     /**
+     * 删除入口在同一事务中清理项目及其历史，拒绝旧版本和尚未完成的运行。
+     * @param id 待删除项目的 ID
+     * @param revision 客户端读取项目时取得的版本
+     * @return 删除结果；被拒绝时项目及历史保持不变
+     */
+    // 项目行锁与运行入库共用，避免检查后出现新任务；两次删除共同提交或回滚。
+    @Transactional
+    public ProjectDeleteResult deleteProject(String id, long revision) {
+        // 先锁定当前项目；并发编辑或运行入库须等待此次事务结束。
+        Optional<Long> currentRevision = jdbcClient.sql("SELECT revision FROM parasol_project WHERE id = ? FOR UPDATE")
+            .param(id).query(Long.class).optional();
+        // 项目已被其他请求删除时，不触碰任何其他项目的记录。
+        if (currentRevision.isEmpty()) {
+            return ProjectDeleteResult.NOT_FOUND;
+        }
+        // 不允许基于旧列表删除别人刚修改的项目。
+        if (currentRevision.get() != revision) {
+            return ProjectDeleteResult.REVISION_CONFLICT;
+        }
+
+        // 正在执行或等待执行的记录仍需要保存进度，不能随项目移除。
+        long activeRuns = jdbcClient.sql(
+                "SELECT COUNT(*) FROM parasol_run WHERE project_id = ? AND status IN ('QUEUED', 'RUNNING')")
+            .param(id).query(Long.class).single();
+        // 不借删除项目中断任务或回滚已经发出的远程请求。
+        if (activeRuns > 0) {
+            return ProjectDeleteResult.ACTIVE_RUNS;
+        }
+
+        // 按外键顺序删除本项目的历史和配置，其他项目不受影响。
+        jdbcClient.sql("DELETE FROM parasol_run WHERE project_id = ?").param(id).update();
+        jdbcClient.sql("DELETE FROM parasol_project WHERE id = ?").param(id).update();
+        return ProjectDeleteResult.DELETED;
+    }
+
+    /**
      * 排队前写入运行快照，使首次轮询能看到尚未出队的任务。
      * @param run 由运行服务初始化的快照
+     * @return 已保存时为 true；项目已删除时为 false
      */
-    public void insertRun(Run run) {
+    // 先锁项目再插入运行；删除事务看到此记录后会拒绝删除，后台提交发生在本事务返回后。
+    @Transactional
+    public boolean insertRun(Run run) {
+        // 与项目删除使用同一行锁，避免旧项目快照产生悬空运行。
+        Optional<String> projectId = jdbcClient.sql("SELECT id FROM parasol_project WHERE id = ? FOR UPDATE")
+            .param(run.projectId()).query(String.class).optional();
+        // 项目已删除时通知调度层终止入队，不发起被测请求。
+        if (projectId.isEmpty()) {
+            return false;
+        }
+
         // 运行记录引用项目，但不引用可编辑或删除的实例或节点。
         jdbcClient.sql("""
                 INSERT INTO parasol_run (id, project_id, instance_id, started_at, status, document)
@@ -84,6 +139,7 @@ public class WorkbenchStore {
                 """)
             .params(run.id(), run.projectId(), run.instanceId(), run.startedAt(), run.status().name(), encode(run))
             .update();
+        return true;
     }
 
     /**

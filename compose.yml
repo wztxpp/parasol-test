@@ -23,8 +23,8 @@ services:
       PARASOL_DB_URL: ${PARASOL_DB_URL:-jdbc:mysql://db:3306/parasol?allowPublicKeyRetrieval=true&sslMode=DISABLED}
       PARASOL_DB_USER: ${PARASOL_DB_USER:-parasol}
       PARASOL_DB_PASSWORD: ${PARASOL_DB_PASSWORD:?Set PARASOL_DB_PASSWORD in .env}
-      PARASOL_ALLOWED_ORIGINS: ${PARASOL_ALLOWED_ORIGINS:-http://127.0.0.1:8080}
+      PARASOL_ALLOWED_ORIGINS: ${PARASOL_ALLOWED_ORIGINS:-http://127.0.0.1:18083}
     ports:
-      - "127.0.0.1:${PARASOL_HOST_PORT:-8080}:8080"
+      - "127.0.0.1:${PARASOL_HOST_PORT:-18083}:18083"
 volumes:
   parasol-mysql:

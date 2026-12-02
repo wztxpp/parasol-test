@@ -1,6 +1,6 @@
 server:
   address: ${PARASOL_BIND:127.0.0.1}
-  port: ${PARASOL_PORT:8080}
+  port: ${PARASOL_PORT:18083}
   error:
     include-message: never
 spring:

@@ -12,18 +12,26 @@ import dev.parasol.model.ProjectModels.TestCase;
 import dev.parasol.model.ProjectModels.TestInstance;
 import dev.parasol.model.ProjectModels.TestNode;
 import dev.parasol.model.RunModels.Run;
+import dev.parasol.model.RunModels.InputValue;
+import dev.parasol.model.RunModels.ResponseSnapshot;
 import dev.parasol.model.RunModels.Status;
 import dev.parasol.model.RunModels.Step;
 import jakarta.annotation.Resource;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
+import org.springframework.http.MediaType;
 
 import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpResponse;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.Charset;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -50,7 +58,7 @@ public class RunnerService {
     private static final Pattern VARIABLE_KEY = Pattern.compile("[a-zA-Z_][a-zA-Z0-9_.-]{0,119}");
 
     // 精确匹配来源，不允许通配符；默认仅开放本机内置示例服务器。
-    @Value("${parasol.allowed-origins:http://127.0.0.1:8080}")
+    @Value("${parasol.allowed-origins:http://127.0.0.1:18083}")
     private String allowedOrigins;
 
     @Resource
@@ -75,7 +83,8 @@ public class RunnerService {
         List<Step> steps = new ArrayList<>(initialRun.steps());
         if (steps.isEmpty() && testCase != null) {
             for (TestNode testNode : testCase.nodes()) {
-                steps.add(new Step(testNode.id(), testNode.name(), Status.QUEUED, null, null, null, List.of()));
+                steps.add(new Step(testNode.id(), testNode.name(), Status.QUEUED, null, null, null, List.of(),
+                    testNode.expectedStatus(), null, null, null, null));
             }
         }
         progress.accept(snapshot(initialRun, Status.RUNNING, steps, null));
@@ -104,13 +113,17 @@ public class RunnerService {
             TestNode testNode = testCase.nodes().get(index);
             Step queuedStep = steps.get(index);
             steps.set(index, new Step(
-                queuedStep.nodeId(), queuedStep.name(), Status.RUNNING, null, null, null, List.of()
+                queuedStep.nodeId(), queuedStep.name(), Status.RUNNING, null, null, null, List.of(),
+                testNode.expectedStatus(), null, null, null, null
             ));
             progress.accept(snapshot(initialRun, Status.RUNNING, steps, null));
 
             // 节点记录耗时从进入运行状态开始，包含发送前在节点间的配置延时。
             long startedAtNanos = System.nanoTime();
             Integer httpStatus = null;
+            // null 表示阶段尚未开始，空集合表示确实执行过但没有连线或输出。
+            List<InputValue> inputValues = null;
+            Map<String, String> nodeOutputs = null;
             try {
                 // 首节点不等待，后续请求按实例设置留出间隔。
                 if (index > 0) {
@@ -122,7 +135,8 @@ public class RunnerService {
                 if (endpoint == null) {
                     throw new RunFailure("节点引用的接口不存在");
                 }
-                Map<String, String> nodeContext = bindInputs(testNode.inputs(), runContext, outputByNode);
+                inputValues = new ArrayList<>();
+                Map<String, String> nodeContext = bindInputs(testNode.inputs(), runContext, outputByNode, inputValues);
                 Map<String, String> headers = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
                 headers.putAll(endpoint.headers());
                 // 先让前置脚本修改请求头和上下文，再渲染最终请求。
@@ -132,17 +146,33 @@ public class RunnerService {
                 // 统一在发送前对保留的头字段求值；已移除的字段不触发变量校验。
                 headers.replaceAll((name, template) -> renderHeader(template, nodeContext));
 
-                // 不跨来源、不跟随重定向；底层响应只在当前步骤内可见。
+                // 请求提交前发布真实内容，网络失败或停机时仍可查到已经准备的请求。
+                int stepIndex = index;
+                List<InputValue> boundInputs = inputValues;
                 HttpResponse<byte[]> response = requestTransport.send(
-                    origin, endpoint.method(), path, headers, body, deadline - System.nanoTime()
+                    origin, endpoint.method(), path, headers, body, deadline - System.nanoTime(), request -> {
+                        steps.set(stepIndex, new Step(
+                            queuedStep.nodeId(), queuedStep.name(), Status.RUNNING, null, null, null, List.of(),
+                            testNode.expectedStatus(), request, null, boundInputs, null
+                        ));
+                        progress.accept(snapshot(initialRun, Status.RUNNING, steps, null));
+                    }
                 );
+                // 先保存响应再判断状态和断言，失败报告也能解释实际收到的内容。
                 httpStatus = response.statusCode();
+                Step requestedStep = steps.get(index);
+                ResponseSnapshot responseSnapshot = snapshotResponse(response);
+                steps.set(index, new Step(
+                    queuedStep.nodeId(), queuedStep.name(), Status.RUNNING, httpStatus, null, null, List.of(),
+                    testNode.expectedStatus(), requestedStep.request(), responseSnapshot, inputValues, null
+                ));
                 if (httpStatus != testNode.expectedStatus()) {
                     throw new RunFailure("HTTP 状态应为 " + testNode.expectedStatus() + "，实际为 " + httpStatus);
                 }
 
-                // 解析响应输出后再执行后置脚本，并只将键名交给运行历史。
-                Map<String, String> nodeOutputs = exportValues(testNode.exports(), response.body());
+                // 提取结果独立于后置断言，后续失败仍保留已经得到的输出值。
+                nodeOutputs = new LinkedHashMap<>();
+                exportValues(testNode.exports(), response.body(), nodeOutputs);
                 for (Map.Entry<String, String> output : nodeOutputs.entrySet()) {
                     // 连线可引用某次输出的原始值，因此单独限制整条链需保留的历史输出。
                     retainedOutputChars += output.getValue().length();
@@ -156,15 +186,18 @@ public class RunnerService {
                 long durationMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAtNanos);
                 steps.set(index, new Step(
                     queuedStep.nodeId(), queuedStep.name(), Status.SUCCEEDED,
-                    httpStatus, durationMs, null, List.copyOf(nodeOutputs.keySet())
+                    httpStatus, durationMs, null, List.copyOf(nodeOutputs.keySet()), testNode.expectedStatus(),
+                    requestedStep.request(), responseSnapshot, inputValues, nodeOutputs
                 ));
             } catch (RunFailure failure) {
                 // 报告脱敏原因并跳过未执行节点；不为失败请求自动重试。
-                finishFailed(initialRun, progress, steps, index, httpStatus, startedAtNanos, failure.getMessage());
+                finishFailed(initialRun, progress, steps, index, httpStatus, startedAtNanos, failure.getMessage(),
+                    inputValues, nodeOutputs);
                 return;
             } catch (InterruptedException exception) {
                 // 发布终态后恢复中断标志，避免影响调用方写入最终快照。
-                finishFailed(initialRun, progress, steps, index, httpStatus, startedAtNanos, "运行已停止");
+                finishFailed(initialRun, progress, steps, index, httpStatus, startedAtNanos, "运行已停止",
+                    inputValues, nodeOutputs);
                 Thread.currentThread().interrupt();
                 return;
             }
@@ -225,10 +258,12 @@ public class RunnerService {
      * @param inputs 当前节点显式配置的输入连线
      * @param runContext 运行实例的共享变量，保持原样
      * @param outputByNode 已经完成的节点各自的原始输出
+     * @param inputValues 接收每条连线绑定时的来源和值，供当前节点报告保存
      * @return 含节点局部输入别名的可变上下文副本
      */
     private Map<String, String> bindInputs(
-        List<InputBinding> inputs, Map<String, String> runContext, Map<String, Map<String, String>> outputByNode
+        List<InputBinding> inputs, Map<String, String> runContext, Map<String, Map<String, String>> outputByNode,
+        List<InputValue> inputValues
     ) {
         // 继承实例初始变量和前序节点共享值，显式连线可覆盖当前节点变量。
         Map<String, String> nodeContext = new LinkedHashMap<>(runContext);
@@ -238,7 +273,10 @@ public class RunnerService {
                 throw new RunFailure("输入连线指向未执行的节点或不存在的输出键");
             }
             // 原始输出按源节点编号保留，避免多个节点输出同名键时串值。
-            nodeContext.put(input.targetKey(), sourceOutput.get(input.sourceKey()));
+            String value = sourceOutput.get(input.sourceKey());
+            nodeContext.put(input.targetKey(), value);
+            // 值在绑定时冻结，之后的脚本或同名输出不会改写这条传值记录。
+            inputValues.add(new InputValue(input.sourceNodeId(), input.sourceKey(), input.targetKey(), value));
         }
         return nodeContext;
     }
@@ -377,16 +415,49 @@ public class RunnerService {
     }
 
     /**
+     * 将完整响应转为报告正文，文本按声明字符集读取，非文本字节保留 Base64。
+     * @param response 传输层在现有大小限制内完整读取的响应
+     * @return 不丢失原始正文且带有表示方式的响应快照
+     */
+    private ResponseSnapshot snapshotResponse(HttpResponse<byte[]> response) {
+        // 没有声明字符集时按 UTF-8 读取；不使用系统默认字符集。
+        try {
+            Charset charset = StandardCharsets.UTF_8;
+            String contentType = response.headers().firstValue("Content-Type").orElse(null);
+            if (contentType != null) {
+                Charset declaredCharset = MediaType.parseMediaType(contentType).getCharset();
+                if (declaredCharset != null) {
+                    charset = declaredCharset;
+                }
+            }
+
+            // 解码器拒绝非法字节，不用替换字符掩盖正文；控制字节不当作可读文本。
+            String body = charset.newDecoder().decode(ByteBuffer.wrap(response.body())).toString();
+            boolean hasBinaryControl = body.chars()
+                .anyMatch(character -> Character.isISOControl(character)
+                    && character != '\r' && character != '\n' && character != '\t');
+            if (!hasBinaryControl) {
+                return new ResponseSnapshot(response.headers().map(), body, "text");
+            }
+        } catch (IllegalArgumentException | CharacterCodingException exception) {
+            // 字符集无效或字节无法解码时仅改变展示编码，不让报告转换改变测试结论。
+        }
+
+        // 不可按文本展示时完整保存原始字节，由页面明确标注 Base64。
+        String body = Base64.getEncoder().encodeToString(response.body());
+        return new ResponseSnapshot(response.headers().map(), body, "base64");
+    }
+
+    /**
      * 仅在节点有输出绑定时解析响应 JSON。缺少字段与合法 JSON null 分开处理。
      * @param bindings 用户配置的 JSON Pointer 到输出键的映射
      * @param body 已经过传输层大小限制的临时响应字节
-     * @return 按定义顺序收集的输出键和值，仅在本次运行使用
+     * @param exports 接收按定义顺序提取的输出；中途失败时保留已提取部分
      */
-    private Map<String, String> exportValues(List<OutputBinding> bindings, byte[] body) {
+    private void exportValues(List<OutputBinding> bindings, byte[] body, Map<String, String> exports) {
         // 没有导出要求时允许空正文或其他格式。
-        Map<String, String> exports = new LinkedHashMap<>();
         if (bindings.isEmpty()) {
-            return exports;
+            return;
         }
 
         // 有输出绑定时必须读到 JSON；解析异常可能包含响应内容，不传播原消息。
@@ -418,7 +489,6 @@ public class RunnerService {
             }
             exports.put(binding.key(), exportValue);
         }
-        return exports;
     }
 
     /**
@@ -430,16 +500,21 @@ public class RunnerService {
      * @param httpStatus 收到响应后为实际状态，未收到时为 null
      * @param startedAtNanos 失败节点在单调时钟上的开始时刻
      * @param message 脱敏后的固定失败说明
+     * @param inputValues 当前节点已经绑定的连线值，尚未绑定时为 null
+     * @param nodeOutputs 当前节点已经提取的输出值，尚未提取时为 null
      */
     private void finishFailed(
         Run initialRun, Consumer<Run> progress, List<Step> steps, int index,
-        Integer httpStatus, long startedAtNanos, String message
+        Integer httpStatus, long startedAtNanos, String message,
+        List<InputValue> inputValues, Map<String, String> nodeOutputs
     ) {
-        // 只保存状态、耗时和安全错误，不保留已经解析的响应或半成品变量。
+        // 保留失败前取得的请求、响应和传值，使 HTTP 成功后的业务失败可追溯。
         Step step = steps.get(index);
         long durationMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAtNanos);
+        List<String> exportKeys = nodeOutputs == null ? List.of() : List.copyOf(nodeOutputs.keySet());
         steps.set(index, new Step(
-            step.nodeId(), step.name(), Status.FAILED, httpStatus, durationMs, message, List.of()
+            step.nodeId(), step.name(), Status.FAILED, httpStatus, durationMs, message, exportKeys,
+            step.expectedStatus(), step.request(), step.response(), inputValues, nodeOutputs
         ));
         // 后续未执行节点与失败节点分开，方便调用链定位停止位置。
         skipQueued(steps);
@@ -456,7 +531,8 @@ public class RunnerService {
             if (step.status() != Status.QUEUED) {
                 return step;
             }
-            return new Step(step.nodeId(), step.name(), Status.SKIPPED, null, null, null, List.of());
+            return new Step(step.nodeId(), step.name(), Status.SKIPPED, null, null, null, List.of(),
+                step.expectedStatus(), step.request(), step.response(), step.inputs(), step.outputs());
         });
     }
 

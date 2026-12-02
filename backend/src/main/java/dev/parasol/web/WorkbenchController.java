@@ -3,6 +3,7 @@ package dev.parasol.web;
 import dev.parasol.model.ProjectModels.Project;
 import dev.parasol.model.RunModels.Run;
 import dev.parasol.store.WorkbenchStore;
+import dev.parasol.store.WorkbenchStore.ProjectDeleteResult;
 import jakarta.annotation.Resource;
 import java.util.List;
 import java.util.Map;
@@ -10,6 +11,7 @@ import java.util.UUID;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
+import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -17,9 +19,11 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.ResponseStatus;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
 import org.springframework.web.server.ResponseStatusException;
 
 /**
@@ -84,6 +88,30 @@ public class WorkbenchController {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "项目已被更新，请重新加载后再编辑");
         }
         return saved;
+    }
+
+    /**
+     * CLI 删除选定项目及全部历史；未完成的运行不会被此操作中断。
+     * @param id 路由中的项目 ID
+     * @param revision 客户端读取项目时取得的版本
+     */
+    @DeleteMapping("/{id}")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public void deleteProject(@PathVariable String id, @RequestParam(required = false) Long revision) {
+        // 删除必须基于有效版本，不能绕过既有的并发编辑保护。
+        if (revision == null || revision < 0) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "请提供有效的项目版本 revision");
+        }
+
+        // 数据库在同一事务内检查版本和运行状态，再清理配置及历史。
+        ProjectDeleteResult result = workbenchStore.deleteProject(id, revision);
+        // 将明确的持久化结果转换成 CLI 可辨别的 HTTP 状态。
+        switch (result) {
+            case NOT_FOUND -> throw new ResponseStatusException(HttpStatus.NOT_FOUND, "项目不存在");
+            case REVISION_CONFLICT -> throw new ResponseStatusException(HttpStatus.CONFLICT, "项目已被更新，请重新读取后删除");
+            case ACTIVE_RUNS -> throw new ResponseStatusException(HttpStatus.CONFLICT, "项目仍有未完成的运行，请结束后再删除");
+            case DELETED -> { }
+        }
     }
 
     /**
@@ -166,6 +194,16 @@ public class WorkbenchController {
  */
 @RestControllerAdvice
 class WorkbenchErrors {
+
+    /**
+     * 拒绝无法转换为声明类型的请求参数，不回显原始参数值。
+     * @return HTTP 400 和简短的参数错误说明
+     */
+    @ExceptionHandler(MethodArgumentTypeMismatchException.class)
+    ResponseEntity<Map<String, String>> invalidParameter() {
+        // 保持错误正文与其他工作台接口相同，便于 CLI 展示。
+        return ResponseEntity.badRequest().body(Map.of("message", "请求参数类型不正确"));
+    }
 
     /**
      * 捕获业务入口明确给出的 HTTP 错误，不改变其状态码。

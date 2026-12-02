@@ -572,7 +572,7 @@ onUnmounted(() => {
         </section>
 
         <template v-else>
-          <section class="project-hero">
+          <section v-if="!selectedRun" class="project-hero">
             <div>
               <p class="eyebrow"><span></span> PROJECT WORKSPACE</p>
               <form v-if="isRenaming" class="rename-project" @submit.prevent="applyRename" @keydown.escape="isRenaming = false">

@@ -12,6 +12,9 @@ import dev.parasol.model.ProjectModels.TestCase;
 import dev.parasol.model.ProjectModels.TestInstance;
 import dev.parasol.model.ProjectModels.TestNode;
 import dev.parasol.model.RunModels.Run;
+import dev.parasol.model.RunModels.InputValue;
+import dev.parasol.model.RunModels.RequestSnapshot;
+import dev.parasol.model.RunModels.Step;
 import dev.parasol.model.RunModels.Status;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -20,15 +23,20 @@ import org.springframework.test.util.ReflectionTestUtils;
 
 import java.io.IOException;
 import java.net.InetSocketAddress;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * 用临时本机 HTTP 服务验证真实请求和运行状态，不连接用户接口或数据库。
@@ -69,7 +77,7 @@ class RunnerServiceTest {
      * 验证前置动作、显式连线、同名输出隔离、后置断言和两次请求之间的间隔。
      */
     @Test
-    void runsLinkedNodesAndEmitsRedactedSnapshots() {
+    void runsLinkedNodesAndRetainsTransferSnapshots() {
         // 第一节点导出原始身份；第二节点覆盖共享同名键，第三节点显式选第一节点。
         String sourceValue = "private-id-68";
         AtomicLong lastSourceAt = new AtomicLong();
@@ -107,7 +115,7 @@ class RunnerServiceTest {
             List.of(new Script("assertEquals", "ok", "true")),
             List.of(new OutputBinding("/ok", "ok")), List.of(new InputBinding("n1", "id", "linked")), 201);
 
-        // 运行真实通信；快照中存在运行中的末节点，且历史不含秘密字段值。
+        // 运行真实通信；请求快照必须对应模板展开和前置脚本后的实际内容。
         List<Run> snapshots = run(List.of(first, second, third), List.of(firstNode, secondNode, thirdNode), origin, 75);
         Run completed = snapshots.getLast();
         assertThat(completed.status()).isEqualTo(Status.SUCCEEDED);
@@ -116,7 +124,26 @@ class RunnerServiceTest {
         assertThat(completed.steps().getLast().exports()).containsExactly("ok");
         assertThat(snapshots).anyMatch(snapshot -> snapshot.steps().getLast().status() == Status.RUNNING);
         assertThat(snapshots.getFirst().steps().getLast().status()).isEqualTo(Status.QUEUED);
-        assertThat(snapshots.toString()).doesNotContain(sourceValue);
+        Step thirdStep = completed.steps().getLast();
+        assertThat(thirdStep.request().method()).isEqualTo("POST");
+        assertThat(thirdStep.request().url()).isEqualTo(origin + "/third/" + sourceValue);
+        assertThat(thirdStep.request().headers()).containsEntry("X-Linked", List.of(sourceValue));
+        assertThat(thirdStep.request().headers()).doesNotContainKeys("X-Remove-Me", "x-remove-me");
+        assertThat(thirdStep.request().body()).isEqualTo("{\"identity\":\"" + sourceValue + "\"}");
+        assertThat(thirdStep.response().body()).isEqualTo("{\"ok\":true}");
+        assertThat(thirdStep.expectedStatus()).isEqualTo(201);
+
+        // 显式连线保留第一节点的原值，不被第二节点的同名输出覆盖。
+        assertThat(thirdStep.inputs()).containsExactly(new InputValue("n1", "id", "linked", sourceValue));
+        assertThat(completed.steps().getFirst().outputs()).containsEntry("id", sourceValue);
+        assertThat(completed.steps().get(1).outputs()).containsEntry("id", "second");
+        assertThat(thirdStep.outputs()).containsEntry("ok", "true");
+        assertThat(snapshots.getFirst().steps().getFirst().inputs()).isNull();
+        assertThat(snapshots.getFirst().steps().getFirst().outputs()).isNull();
+        assertThatThrownBy(() -> thirdStep.outputs().put("ok", "changed"))
+            .isInstanceOf(UnsupportedOperationException.class);
+        assertThatThrownBy(() -> thirdStep.request().headers().get("X-Linked").add("changed"))
+            .isInstanceOf(UnsupportedOperationException.class);
         assertThat(TimeUnit.NANOSECONDS.toMillis(destinationAt.get() - lastSourceAt.get())).isGreaterThanOrEqualTo(75);
     }
 
@@ -125,7 +152,7 @@ class RunnerServiceTest {
      */
     @Test
     void stopsOnUnexpectedResponse() {
-        // 本机接口明确返回非预期状态和应当保密的正文。
+        // 本机接口明确返回非预期状态，报告须保留实际响应解释失败。
         AtomicInteger laterRequests = new AtomicInteger();
         httpServer.createContext("/failure", exchange -> respond(exchange, 500, "private-response"));
         httpServer.createContext("/later", exchange -> {
@@ -143,7 +170,12 @@ class RunnerServiceTest {
         assertThat(failed.steps().getFirst().httpStatus()).isEqualTo(500);
         assertThat(failed.steps().getLast().status()).isEqualTo(Status.SKIPPED);
         assertThat(laterRequests).hasValue(0);
-        assertThat(snapshots.toString()).doesNotContain("private-response");
+        assertThat(failed.steps().getFirst().request().url()).isEqualTo(origin + "/failure");
+        assertThat(failed.steps().getFirst().response().body()).isEqualTo("private-response");
+        assertThat(failed.steps().getFirst().expectedStatus()).isEqualTo(200);
+        assertThat(failed.steps().getFirst().outputs()).isNull();
+        assertThat(failed.steps().getLast().request()).isNull();
+        assertThat(failed.steps().getLast().inputs()).isNull();
     }
 
     /**
@@ -167,11 +199,14 @@ class RunnerServiceTest {
         Run denied = run(List.of(endpoint("target", "/target")), List.of(node("target", 200)), unapproved, 0).getLast();
         assertThat(denied.error()).contains("允许列表");
         assertThat(denied.steps().getFirst().status()).isEqualTo(Status.SKIPPED);
+        assertThat(denied.steps().getFirst().request()).isNull();
+        assertThat(denied.steps().getFirst().expectedStatus()).isEqualTo(200);
 
         // 网络相对路径不发请求；合法请求只读到 302，本机目标仍未收到。
         Run invalid = run(List.of(endpoint("target", "//localhost/target")),
             List.of(node("target", 200)), origin, 0).getLast();
         assertThat(invalid.error()).contains("单个 /");
+        assertThat(invalid.steps().getFirst().request()).isNull();
         Run redirected = run(List.of(endpoint("redirect", "/redirect")),
             List.of(node("redirect", 302)), origin, 0).getLast();
         assertThat(redirected.status()).isEqualTo(Status.SUCCEEDED);
@@ -196,13 +231,15 @@ class RunnerServiceTest {
         Run failed = run(List.of(endpoint("large", "/large")), List.of(node("large", 200)), origin, 0).getLast();
         assertThat(failed.status()).isEqualTo(Status.FAILED);
         assertThat(failed.error()).contains("超过 1 MiB");
+        assertThat(failed.steps().getFirst().request().url()).isEqualTo(origin + "/large");
+        assertThat(failed.steps().getFirst().response()).isNull();
     }
 
     /**
-     * 验证后置断言失败仍保留实际状态码；声明的变量值不进入终态历史。
+     * 验证后置断言失败仍保留实际状态码、响应和已提取的输出值。
      */
     @Test
-    void failsAfterResponseWithoutPublishingValues() {
+    void retainsResponseAndOutputsWhenAssertionFails() {
         // 请求实际成功，解析和后置断言负责业务层结果。
         httpServer.createContext("/assert", exchange -> respond(exchange, 200, "{\"ok\":false}"));
         Endpoint endpoint = endpoint("assert", "/assert");
@@ -210,11 +247,113 @@ class RunnerServiceTest {
             List.of(new Script("assertEquals", "ok", "expected-secret-value")),
             List.of(new OutputBinding("/ok", "ok")), List.of(), 200);
 
-        // 断言失败不可被 HTTP 200 覆盖，且报告不能写入断言的任何值。
+        // 断言失败不可被 HTTP 200 覆盖，已取得的响应和输出仍用于解释失败。
         Run failed = run(List.of(endpoint), List.of(node), origin, 0).getLast();
         assertThat(failed.status()).isEqualTo(Status.FAILED);
         assertThat(failed.steps().getFirst().httpStatus()).isEqualTo(200);
         assertThat(failed.error()).contains("断言").doesNotContain("expected-secret-value", "false");
+        assertThat(failed.steps().getFirst().response().body()).isEqualTo("{\"ok\":false}");
+        assertThat(failed.steps().getFirst().outputs()).containsEntry("ok", "false");
+        assertThat(failed.steps().getFirst().exports()).containsExactly("ok");
+    }
+
+    /**
+     * 用真实回环响应验证声明字符集、多值响应头和不可解码正文的无损保存。
+     */
+    @Test
+    void retainsResponseCharsetHeadersAndBinaryBody() {
+        // 响应字符集独立于运行机器编码；重复响应头不能只保留最后一个值。
+        httpServer.createContext("/latin", exchange -> {
+            try (exchange) {
+                byte[] body = "café".getBytes(StandardCharsets.ISO_8859_1);
+                exchange.getResponseHeaders().add("Content-Type", "text/plain; charset=ISO-8859-1");
+                exchange.getResponseHeaders().add("X-Repeated", "first");
+                exchange.getResponseHeaders().add("X-Repeated", "second");
+                exchange.sendResponseHeaders(200, body.length);
+                exchange.getResponseBody().write(body);
+            }
+        });
+        Run text = run(List.of(endpoint("latin", "/latin")), List.of(node("latin", 200)), origin, 0).getLast();
+        assertThat(text.status()).isEqualTo(Status.SUCCEEDED);
+        assertThat(text.steps().getFirst().response().body()).isEqualTo("café");
+        assertThat(text.steps().getFirst().response().bodyEncoding()).isEqualTo("text");
+        assertThat(text.steps().getFirst().response().headers().get("x-repeated")).containsExactly("first", "second");
+
+        // 非 UTF-8 字节不能用替换字符丢掉原值，Base64 可还原完整正文。
+        byte[] binaryBody = {(byte) 0xff, 0, 1, 2};
+        httpServer.createContext("/binary", exchange -> {
+            try (exchange) {
+                exchange.getResponseHeaders().add("Content-Type", "application/octet-stream");
+                exchange.sendResponseHeaders(200, binaryBody.length);
+                exchange.getResponseBody().write(binaryBody);
+            }
+        });
+        Run binary = run(List.of(endpoint("binary", "/binary")), List.of(node("binary", 200)), origin, 0).getLast();
+        assertThat(binary.status()).isEqualTo(Status.SUCCEEDED);
+        assertThat(binary.steps().getFirst().response().bodyEncoding()).isEqualTo("base64");
+        assertThat(Base64.getDecoder().decode(binary.steps().getFirst().response().body())).isEqualTo(binaryBody);
+    }
+
+    /**
+     * 通过短预算触发真实 HTTP 超时，请求快照应在等待响应之前已经发布。
+     */
+    @Test
+    void retainsPreparedRequestWhenHttpTimesOut() {
+        // 仅延迟本测试的回环响应，不访问外部服务或改变生产超时配置。
+        httpServer.createContext("/slow", exchange -> {
+            try (exchange) {
+                try {
+                    Thread.sleep(250);
+                } catch (InterruptedException exception) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        });
+        AtomicReference<RequestSnapshot> recorded = new AtomicReference<>();
+        RequestTransport transport = new RequestTransport();
+        assertThatThrownBy(() -> transport.send(URI.create(origin), "POST", "/slow", Map.of("X-Check", "sent"),
+            "request-before-timeout", Duration.ofMillis(50).toNanos(), recorded::set))
+            .isInstanceOf(RunFailure.class);
+
+        // 即使没有取得完整响应，报告仍能显示请求方法、地址、头和正文。
+        assertThat(recorded.get().method()).isEqualTo("POST");
+        assertThat(recorded.get().url()).isEqualTo(origin + "/slow");
+        assertThat(recorded.get().headers()).containsEntry("X-Check", List.of("sent"));
+        assertThat(recorded.get().body()).isEqualTo("request-before-timeout");
+    }
+
+    /**
+     * 同步保存快照耗尽运行预算后，传输层必须失败且不能向回环服务发出请求。
+     */
+    @Test
+    void doesNotSendWhenSavingRequestExhaustsRunBudget() {
+        // 服务端计数证明超时发生在发送之前，而不是收到请求后才取消等待。
+        AtomicInteger requests = new AtomicInteger();
+        httpServer.createContext("/after-snapshot", exchange -> {
+            requests.incrementAndGet();
+            respond(exchange, 200, "unexpected-request");
+        });
+        AtomicReference<RequestSnapshot> recorded = new AtomicReference<>();
+        RequestTransport transport = new RequestTransport();
+
+        // 延迟回调模拟报告写库耗时，超过传入预算但不修改生产超时常量。
+        assertThatThrownBy(() -> transport.send(URI.create(origin), "GET", "/after-snapshot", Map.of(), "",
+            Duration.ofMillis(100).toNanos(), request -> {
+                recorded.set(request);
+                try {
+                    Thread.sleep(150);
+                } catch (InterruptedException exception) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException("测试中的快照保存等待被中断", exception);
+                }
+            }))
+            .isInstanceOf(RunFailure.class)
+            .hasMessage("测试用例运行超时");
+
+        // 已生成的请求快照仍可用于失败报告，但服务端没有收到任何请求。
+        assertThat(recorded.get()).isNotNull();
+        assertThat(recorded.get().url()).isEqualTo(origin + "/after-snapshot");
+        assertThat(requests).hasValue(0);
     }
 
     /**

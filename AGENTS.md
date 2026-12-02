@@ -1,5 +1,8 @@
 # Parasol Test repository instructions
 
+- Local deployment instructions are maintained in [deploy-guide.md](deploy-guide.md). Read it before local startup or deployment; keep it in sync when changing ports, startup commands, prerequisites or local configuration.
+- Use the [parasol-cli Skill](.agents/skills/parasol-cli/SKILL.md) when managing projects, endpoints, test cases or test instances through the CLI. Read it even if it is not listed in automatic skill discovery. Its global entry at `C:/Users/wangzhetong/.codex/skills/parasol-cli` links to this repository's Skill directory so it can be used from other projects; maintain this single source with the CLI.
+- When related business functions, parameters or contracts change, update the CLI implementation, its tests, this Skill and affected usage examples in the same change. Keep supported operations consistent across the application, CLI and Skill; do not leave the CLI or Skill describing obsolete behavior.
 - Follow the domain names in README and docs/api.md. An endpoint is not a test node; a test case is a chain; a test instance is a runnable configuration; a run is an execution record.
 - Keep project validation, run orchestration, bounded HTTP execution, JDBC and Vue separate. Prefer straightforward control flow, named intermediate values, explicit Java types and one business concern per method. Validate each contract condition at its actual boundary.
 - New handwritten Java methods use multi-line Chinese Javadoc and explain each parameter and non-void return. Separate meaningful steps and unusual branches with short Chinese comments, without unrelated comment churn. Use field injection for Spring-managed service dependencies, with type-based field names. Vue follows the local formatting.
