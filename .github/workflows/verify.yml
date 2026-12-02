@@ -1,0 +1,49 @@
+name: Verify Parasol
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_DATABASE: parasol_verify
+          MYSQL_USER: parasol_verify
+          MYSQL_PASSWORD: local-ci-fixture
+          MYSQL_ROOT_PASSWORD: local-ci-root-fixture
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysql --protocol=tcp -h 127.0.0.1 -u parasol_verify --password=local-ci-fixture parasol_verify -e 'SELECT 1'"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+    env:
+      PARASOL_TEST_DB_URL: jdbc:mysql://127.0.0.1:3306/parasol_verify?allowPublicKeyRetrieval=true&sslMode=DISABLED
+      PARASOL_TEST_DB_USER: parasol_verify
+      PARASOL_TEST_DB_PASSWORD: local-ci-fixture
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+      - name: Build Vue
+        run: npm ci && npm run build
+        working-directory: frontend
+      - name: Run tests with MySQL and package
+        run: mvn -B -ntp -f backend/pom.xml verify

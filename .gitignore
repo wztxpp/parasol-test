@@ -1,0 +1,13 @@
+.env
+.env.local
+.idea/
+.vscode/
+*.log
+backend/target/
+frontend/node_modules/
+frontend/dist/
+
+# Private Spring Boot overrides
+/local.yml
+/backend/local.yml
+.attach_pid*

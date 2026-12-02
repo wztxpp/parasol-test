@@ -1,0 +1,30 @@
+services:
+  db:
+    image: mysql:8.4
+    environment:
+      MYSQL_DATABASE: parasol
+      MYSQL_USER: ${PARASOL_DB_USER:-parasol}
+      MYSQL_PASSWORD: ${PARASOL_DB_PASSWORD:?Set PARASOL_DB_PASSWORD in .env}
+      MYSQL_ROOT_PASSWORD: ${PARASOL_DB_ROOT_PASSWORD:?Set PARASOL_DB_ROOT_PASSWORD in .env}
+    volumes:
+      - parasol-mysql:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysql --protocol=tcp -h 127.0.0.1 -u \"$$MYSQL_USER\" --password=\"$$MYSQL_PASSWORD\" \"$$MYSQL_DATABASE\" -e 'SELECT 1' >/dev/null 2>&1"]
+      interval: 4s
+      timeout: 4s
+      retries: 30
+  app:
+    build: .
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PARASOL_BIND: 0.0.0.0
+      PARASOL_DB_URL: ${PARASOL_DB_URL:-jdbc:mysql://db:3306/parasol?allowPublicKeyRetrieval=true&sslMode=DISABLED}
+      PARASOL_DB_USER: ${PARASOL_DB_USER:-parasol}
+      PARASOL_DB_PASSWORD: ${PARASOL_DB_PASSWORD:?Set PARASOL_DB_PASSWORD in .env}
+      PARASOL_ALLOWED_ORIGINS: ${PARASOL_ALLOWED_ORIGINS:-http://127.0.0.1:8080}
+    ports:
+      - "127.0.0.1:${PARASOL_HOST_PORT:-8080}:8080"
+volumes:
+  parasol-mysql:

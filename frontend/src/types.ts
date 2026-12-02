@@ -1,0 +1,84 @@
+export type StringMap = Record<string, string>
+
+export type Endpoint = {
+  id: string
+  name: string
+  method: string
+  path: string
+  headers: StringMap
+  body: string
+}
+
+export type ScriptOperation = 'addHeader' | 'removeHeader' | 'addContextEntry' | 'assertEquals'
+
+export type Script = {
+  op: ScriptOperation
+  key: string
+  value: string
+}
+
+export type InputBinding = { sourceNodeId: string; sourceKey: string; targetKey: string }
+export type OutputBinding = { path: string; key: string }
+
+export type TestNode = {
+  id: string
+  name: string
+  endpointId: string
+  before: Script[]
+  after: Script[]
+  exports: OutputBinding[]
+  inputs: InputBinding[]
+  expectedStatus: number
+}
+
+export type TestCase = { id: string; name: string; nodes: TestNode[] }
+
+export type TestInstance = {
+  id: string
+  name: string
+  testCaseId: string
+  baseUrl: string
+  intervalMs: number
+  variables: StringMap
+}
+
+export type Project = {
+  id: string
+  revision: number
+  name: string
+  endpoints: Endpoint[]
+  testCases: TestCase[]
+  instances: TestInstance[]
+}
+
+export type Status = 'QUEUED' | 'RUNNING' | 'SUCCEEDED' | 'FAILED' | 'SKIPPED'
+
+export type Step = {
+  nodeId: string
+  name: string
+  status: Status
+  httpStatus: number | null
+  durationMs: number | null
+  error: string | null
+  exports: string[]
+}
+
+export type Run = {
+  id: string
+  projectId: string
+  instanceId: string
+  instanceName: string
+  status: Status
+  startedAt: string
+  finishedAt: string | null
+  steps: Step[]
+  error: string | null
+}
+
+export const statusLabel: Record<Status, string> = {
+  QUEUED: '等待',
+  RUNNING: '运行中',
+  SUCCEEDED: '成功',
+  FAILED: '失败',
+  SKIPPED: '跳过',
+}

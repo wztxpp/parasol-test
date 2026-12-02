@@ -1,0 +1,16 @@
+server:
+  address: ${PARASOL_BIND:127.0.0.1}
+  port: ${PARASOL_PORT:8080}
+  error:
+    include-message: never
+spring:
+  application:
+    name: parasol-test
+  datasource:
+    url: ${PARASOL_DB_URL:jdbc:mysql://127.0.0.1:3306/parasol}
+    username: ${PARASOL_DB_USER:parasol}
+    password: ${PARASOL_DB_PASSWORD:}
+  flyway:
+    enabled: true
+parasol:
+  allowed-origins: ${PARASOL_ALLOWED_ORIGINS:http://127.0.0.1:${server.port}}
