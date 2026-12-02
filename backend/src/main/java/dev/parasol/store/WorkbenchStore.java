@@ -78,8 +78,11 @@ public class WorkbenchStore {
      */
     public void insertRun(Run run) {
         // 运行记录引用项目，但不引用可编辑或删除的实例或节点。
-        jdbcClient.sql("INSERT INTO parasol_run (id, project_id, started_at, status, document) VALUES (?, ?, ?, ?, ?)")
-            .params(run.id(), run.projectId(), run.startedAt(), run.status().name(), encode(run))
+        jdbcClient.sql("""
+                INSERT INTO parasol_run (id, project_id, instance_id, started_at, status, document)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """)
+            .params(run.id(), run.projectId(), run.instanceId(), run.startedAt(), run.status().name(), encode(run))
             .update();
     }
 
@@ -120,6 +123,45 @@ public class WorkbenchStore {
                 ORDER BY started_at DESC, id DESC LIMIT 30
                 """)
             .param(projectId)
+            .query((row, index) -> decode(row.getString("document"), Run.class))
+            .list();
+    }
+
+    /**
+     * 实例列表请求每份配置最近的一次运行，含已删除实例的历史标识。
+     * @param projectId 当前工作台项目
+     * @return 每个有历史的实例最多一条运行，按时间从新到旧排序
+     */
+    public List<Run> latestInstanceRuns(String projectId) {
+        // 先限定项目再分组，防止不同项目复用实例 ID 时混在一起。
+        return jdbcClient.sql("""
+                SELECT document FROM (
+                    SELECT document, started_at, id, ROW_NUMBER() OVER (
+                        PARTITION BY instance_id ORDER BY started_at DESC, id DESC
+                    ) AS instance_rank
+                    FROM parasol_run WHERE project_id = ?
+                ) latest_instances
+                WHERE instance_rank = 1
+                ORDER BY started_at DESC, id DESC
+                """)
+            .param(projectId)
+            .query((row, index) -> decode(row.getString("document"), Run.class))
+            .list();
+    }
+
+    /**
+     * 展开实例时读取其最近三十条运行，包括已删除配置保留的历史。
+     * @param projectId 当前工作台项目
+     * @param instanceId 当前被展开的实例
+     * @return 该实例从新到旧的运行记录；从未运行时为空列表
+     */
+    public List<Run> recentInstanceRuns(String projectId, String instanceId) {
+        // 在 SQL 中应用实例范围和上限，而非从项目最近三十条中截取。
+        return jdbcClient.sql("""
+                SELECT document FROM parasol_run WHERE project_id = ? AND instance_id = ?
+                ORDER BY started_at DESC, id DESC LIMIT 30
+                """)
+            .params(projectId, instanceId)
             .query((row, index) -> decode(row.getString("document"), Run.class))
             .list();
     }

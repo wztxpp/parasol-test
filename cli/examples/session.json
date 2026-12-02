@@ -1,0 +1,6 @@
+{
+  "id": "cli-session",
+  "name": "签发示例凭证",
+  "method": "POST",
+  "path": "/api/demo/session"
+}

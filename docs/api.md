@@ -5,6 +5,8 @@ All endpoints use JSON, prefix `/api`. Keys below are camelCase. IDs are strings
 - GET /projects → `Project[]`
 - POST /projects with `{"name":"..."}` → empty Project with server-generated id, revision 0.
 - PUT /projects/{id} with a complete Project → saved Project with incremented revision. Stale updates are 409.
+- GET /projects/{id}/instances/latest-runs → `Run[]` (latest saved run per instance, including archived instance IDs).
+- GET /projects/{id}/instances/{instanceId}/runs → `Run[]` (last 30 for that instance, even if its configuration was removed).
 - GET /projects/{id}/runs → `Run[]` newest first (last 30).
 - POST /projects/{id}/instances/{instanceId}/runs → persisted Run (HTTP 202; runs asynchronously).
 - GET /projects/{id}/runs/{runId} → current Run; poll e.g. 300 ms with no overlapping poll calls, terminal on SUCCEEDED/FAILED.

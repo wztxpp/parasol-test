@@ -70,7 +70,7 @@ public class DemoController {
 
         // 实例的等待间隔让运行界面能看清两个请求的切换。
         TestCase testCase = new TestCase("demo-chain", "登录 → 资料核对", List.of(sessionNode, profileNode));
-        TestInstance instance = new TestInstance("demo-local", "本地示例", testCase.id(), baseUrl, 650,
+        TestInstance instance = new TestInstance("demo-local", "本地示例", testCase.id(), baseUrl, 300,
             Map.of("prefix", "demo"));
         Project project = new Project(UUID.randomUUID().toString(), 0, "Parasol 示例 · 登录与资料",
             List.of(createSession, getProfile), List.of(testCase), List.of(instance));

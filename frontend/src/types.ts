@@ -82,3 +82,11 @@ export const statusLabel: Record<Status, string> = {
   FAILED: '失败',
   SKIPPED: '跳过',
 }
+
+export type WorkspaceTab = 'endpoints' | 'testCases' | 'instances'
+
+const runTimeFormatter = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'medium' })
+
+export function formatRunTime(timestamp: string) {
+  return runTimeFormatter.format(new Date(timestamp))
+}

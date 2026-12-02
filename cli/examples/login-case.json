@@ -1,0 +1,37 @@
+{
+  "id": "cli-login-case",
+  "name": "登录 → 资料核对（CLI）",
+  "nodes": [
+    {
+      "id": "issue",
+      "name": "签发示例凭证",
+      "endpointId": "cli-session",
+      "exports": [
+        { "path": "/token", "key": "token" },
+        { "path": "/userId", "key": "userId" }
+      ],
+      "after": [
+        { "op": "addContextEntry", "key": "requestLabel", "value": "demo-${userId}" }
+      ]
+    },
+    {
+      "id": "verify",
+      "name": "核对示例资料",
+      "endpointId": "cli-profile",
+      "inputs": [
+        { "sourceNodeId": "issue", "sourceKey": "userId", "targetKey": "profileId" }
+      ],
+      "before": [
+        { "op": "addHeader", "key": "Authorization", "value": "Bearer ${token}" },
+        { "op": "addHeader", "key": "X-Request-Label", "value": "${requestLabel}" },
+        { "op": "removeHeader", "key": "X-Unused" }
+      ],
+      "exports": [
+        { "path": "/id", "key": "actualUser" }
+      ],
+      "after": [
+        { "op": "assertEquals", "key": "actualUser", "value": "${profileId}" }
+      ]
+    }
+  ]
+}

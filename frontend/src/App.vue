@@ -7,24 +7,28 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ApiError, api } from './api'
 import ChainEditor from './components/ChainEditor.vue'
 import RecordEditor from './components/RecordEditor.vue'
+import ProjectEntries from './components/ProjectEntries.vue'
 import RunTimeline from './components/RunTimeline.vue'
-import type { Endpoint, Project, Run, TestCase, TestInstance } from './types'
-import { statusLabel } from './types'
-
-type WorkspaceTab = 'endpoints' | 'testCases' | 'instances' | 'runs'
+import type { Endpoint, Project, Run, TestCase, TestInstance, WorkspaceTab } from './types'
+import { formatRunTime, statusLabel } from './types'
 
 const tabs = [
   { id: 'endpoints', label: '接口定义', icon: Cable },
   { id: 'testCases', label: '测试用例', icon: GitBranch },
   { id: 'instances', label: '测试实例', icon: Layers3 },
-  { id: 'runs', label: '运行记录', icon: Activity },
 ] as const
+const activeRunPollMs = 120
 const methods = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS']
 
 const projects = ref<Project[]>([])
 const draft = ref<Project>()
 const selectedTab = ref<WorkspaceTab>('endpoints')
 const selectedItemId = ref('')
+const expandedProjects = ref(new Set<string>())
+const historyInstanceId = ref('')
+const latestRuns = ref<Run[]>([])
+const latestError = ref('')
+const historyError = ref('')
 const selectedRun = ref<Run>()
 const history = ref<Run[]>([])
 const isLoading = ref(true)
@@ -32,7 +36,8 @@ const isWriting = ref(false)
 const isCreating = ref(false)
 const isRenaming = ref(false)
 const proposedName = ref('')
-const isRunning = ref(false)
+const launchingInstanceId = ref('')
+const isLatestLoading = ref(false)
 const isHistoryLoading = ref(false)
 const createName = ref('')
 const createDialog = ref<HTMLDialogElement>()
@@ -42,19 +47,22 @@ const notice = ref('')
 let activePoll: AbortController | undefined
 let pollTimer: number | undefined
 let historyRequest = 0
+let latestRequest = 0
 
 const savedProject = computed(() => projects.value.find((project) => project.id === draft.value?.id))
 const dirty = computed(() => JSON.stringify(draft.value) !== JSON.stringify(savedProject.value))
-const mayRun = computed(() => !dirty.value && !isRunning.value && !isWriting.value)
+const mayRun = computed(() => !dirty.value && !launchingInstanceId.value && !isWriting.value)
 const activeEndpoint = computed(() => draft.value?.endpoints.find((endpoint) => endpoint.id === selectedItemId.value))
 const activeCase = computed(() => draft.value?.testCases.find((testCase) => testCase.id === selectedItemId.value))
 const activeInstance = computed(() => draft.value?.instances.find((instance) => instance.id === selectedItemId.value))
-const currentItems = computed(() => {
-  if (!draft.value || selectedTab.value === 'runs') {
-    return []
-  }
-  return draft.value[selectedTab.value]
+const historyInstance = computed(() =>
+  draft.value?.instances.find((instance) => instance.id === historyInstanceId.value),
+)
+const historyTitle = computed(() => {
+  const latest = latestRuns.value.find((run) => run.instanceId === historyInstanceId.value)
+  return historyInstance.value?.name ?? latest?.instanceName ?? '已移除实例'
 })
+const currentTab = computed(() => tabs.find((tab) => tab.id === selectedTab.value)!)
 
 function explainFailure(failure: unknown) {
   if (failure instanceof ApiError && failure.status === 409) {
@@ -97,21 +105,68 @@ function selectProject(project: Project, tab: WorkspaceTab = 'endpoints') {
     return
   }
 
-  // 项目配置与编辑草稿分开，只有保存成功才替换快照。
-  stopPolling()
-  selectedRun.value = undefined
-  history.value = []
-  pollError.value = ''
+  // 切换项目会使旧请求失效，不能把上一个项目的运行记录挂到新项目。
+  latestRequest++
+  latestRuns.value = []
+  latestError.value = ''
+  isLatestLoading.value = false
   error.value = ''
   notice.value = ''
   isRenaming.value = false
+  expandedProjects.value.add(project.id)
+  // 项目配置与编辑草稿分开，只有保存成功才替换快照。
   draft.value = JSON.parse(JSON.stringify(project)) as Project
   selectTab(tab)
 }
 
+function toggleProject(projectId: string) {
+  if (expandedProjects.value.has(projectId)) {
+    expandedProjects.value.delete(projectId)
+  } else {
+    expandedProjects.value.add(projectId)
+  }
+}
+
+function selectProjectSection(project: Project, tab: WorkspaceTab) {
+  if (project.id === draft.value?.id) {
+    selectTab(tab)
+    return
+  }
+  selectProject(project, tab)
+}
+
+function clearRunView() {
+  stopPolling()
+  selectedRun.value = undefined
+  pollError.value = ''
+}
+
+function clearHistory() {
+  historyRequest++
+  historyInstanceId.value = ''
+  history.value = []
+  historyError.value = ''
+  isHistoryLoading.value = false
+}
+
 function selectTab(tab: WorkspaceTab) {
+  clearRunView()
+  clearHistory()
   selectedTab.value = tab
-  selectedItemId.value = currentItems.value[0]?.id ?? ''
+  selectedItemId.value = ''
+  if (tab === 'instances') {
+    void loadLatestRuns()
+  }
+}
+
+function openEditor(itemId: string) {
+  selectedItemId.value = itemId
+  error.value = ''
+}
+
+function closeEditor() {
+  selectedItemId.value = ''
+  error.value = ''
 }
 
 async function createProject(demo = false) {
@@ -154,6 +209,9 @@ async function saveProject() {
     projects.value = projects.value.map((project) => project.id === saved.id ? saved : project)
     draft.value = structuredClone(saved)
     notice.value = '项目已保存。'
+    if (selectedTab.value === 'instances') {
+      void loadLatestRuns()
+    }
   } catch (failure) {
     error.value = explainFailure(failure)
   } finally {
@@ -187,7 +245,7 @@ function discardChanges() {
   const saved: Project = JSON.parse(JSON.stringify(savedProject.value))
   // 放弃修改不触碰服务器，也不丢弃已经启动的运行任务。
   draft.value = saved
-  selectedItemId.value = currentItems.value[0]?.id ?? ''
+  selectedItemId.value = ''
   error.value = ''
   notice.value = '未保存的修改已放弃。'
 }
@@ -216,7 +274,7 @@ function addItem() {
       name: '新测试实例',
       testCaseId: testCase.id,
       baseUrl: '',
-      intervalMs: 500,
+      intervalMs: 300,
       variables: {},
     }
     project.instances.push(instance)
@@ -230,7 +288,7 @@ function addItem() {
 
 function removeItem() {
   const project = draft.value
-  if (!project || selectedTab.value === 'runs') {
+  if (!project) {
     return
   }
   const id = selectedItemId.value
@@ -251,31 +309,79 @@ function removeItem() {
   }
 
   error.value = ''
-  selectedItemId.value = currentItems.value[0]?.id ?? ''
+  selectedItemId.value = ''
 }
 
-async function loadHistory() {
+async function loadLatestRuns() {
   const projectId = draft.value?.id
   if (!projectId) {
     return
   }
 
+  const requestId = ++latestRequest
+  isLatestLoading.value = true
+  latestError.value = ''
+  try {
+    const runs = await api.latestRuns(projectId)
+    if (draft.value?.id === projectId && requestId === latestRequest) {
+      latestRuns.value = runs
+    }
+  } catch (failure) {
+    if (draft.value?.id === projectId && requestId === latestRequest) {
+      latestError.value = explainFailure(failure)
+    }
+  } finally {
+    if (requestId === latestRequest) {
+      isLatestLoading.value = false
+    }
+  }
+}
+
+async function loadHistory() {
+  const projectId = draft.value?.id
+  const instanceId = historyInstanceId.value
+  if (!projectId || !instanceId) {
+    return
+  }
+
   const requestId = ++historyRequest
   isHistoryLoading.value = true
+  historyError.value = ''
   try {
-    const runs = await api.runs(projectId)
+    const runs = await api.instanceRuns(projectId, instanceId)
     if (draft.value?.id === projectId && requestId === historyRequest) {
       history.value = runs
     }
   } catch (failure) {
     if (draft.value?.id === projectId && requestId === historyRequest) {
-      error.value = explainFailure(failure)
+      historyError.value = explainFailure(failure)
     }
   } finally {
     if (requestId === historyRequest) {
       isHistoryLoading.value = false
     }
   }
+}
+
+function openHistory(instanceId: string) {
+  clearRunView()
+  clearHistory()
+  selectedItemId.value = ''
+  historyInstanceId.value = instanceId
+  void loadHistory()
+}
+
+function closeHistory() {
+  clearRunView()
+  clearHistory()
+  void loadLatestRuns()
+}
+
+function openRunDetails(run: Run) {
+  clearHistory()
+  selectedItemId.value = ''
+  historyInstanceId.value = run.instanceId
+  watchRun(run)
 }
 
 function watchRun(run: Run) {
@@ -297,9 +403,9 @@ function watchRun(run: Run) {
       selectedRun.value = latest
       if (latest.status === 'QUEUED' || latest.status === 'RUNNING') {
         // 响应结束后再约下一次轮询，避免慢响应被更老的状态覆盖。
-        pollTimer = window.setTimeout(refresh, 300)
+        pollTimer = window.setTimeout(refresh, activeRunPollMs)
       } else {
-        void loadHistory()
+        void loadLatestRuns()
       }
     } catch (failure) {
       if (!pollController.signal.aborted) {
@@ -316,32 +422,26 @@ async function startRun(instance: TestInstance) {
     return
   }
   const projectId = draft.value.id
-  isRunning.value = true
+  launchingInstanceId.value = instance.id
   error.value = ''
   try {
     const run = await api.startRun(projectId, instance.id)
     // 切换项目不会取消服务器任务；不把另一项目的运行详情带到当前页。
     if (draft.value?.id === projectId) {
-      selectTab('runs')
-      watchRun(run)
+      selectTab('instances')
+      openRunDetails(run)
     }
   } catch (failure) {
     if (draft.value?.id === projectId) {
       error.value = explainFailure(failure)
     }
   } finally {
-    isRunning.value = false
+    launchingInstanceId.value = ''
   }
 }
 
-function selectHistoryRun(run: Run) {
-  watchRun(run)
-}
-
 function closeRun() {
-  stopPolling()
-  selectedRun.value = undefined
-  pollError.value = ''
+  clearRunView()
   void loadHistory()
 }
 
@@ -353,16 +453,6 @@ function selectProjectFromMenu(event: Event) {
   }
   select.value = draft.value?.id ?? ''
 }
-
-function formatTime(timestamp: string) {
-  return new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'medium' }).format(new Date(timestamp))
-}
-
-watch(selectedTab, (tab) => {
-  if (tab === 'runs') {
-    void loadHistory()
-  }
-})
 
 watch(isCreating, async (open) => {
   if (!open) {
@@ -403,17 +493,32 @@ onUnmounted(() => {
       </a>
       <div class="sidebar-projects">
         <div class="sidebar-label"><span>我的项目</span><button class="icon-button" type="button" title="新建项目" aria-label="新建项目" :disabled="isWriting" @click="isCreating = true"><Plus :size="18" /></button></div>
-        <button
-          v-for="project in projects"
-          :key="project.id"
-          type="button"
-          class="sidebar-project"
-          :class="{ active: draft?.id === project.id }"
-          :disabled="isWriting"
-          @click="project.id !== draft?.id && selectProject(project)"
-        >
-          <FolderKanban :size="17" /><span>{{ project.name }}</span>
-        </button>
+        <div v-for="project in projects" :key="project.id" class="sidebar-project-group">
+          <button
+            type="button"
+            class="sidebar-project"
+            :class="{ active: draft?.id === project.id }"
+            :aria-expanded="expandedProjects.has(project.id)"
+            :aria-controls="'project-' + project.id"
+            @click="toggleProject(project.id)"
+          >
+            <FolderKanban :size="17" /><span>{{ project.name }}</span>
+            <ChevronDown :size="14" class="project-chevron" aria-hidden="true" />
+          </button>
+          <div :id="'project-' + project.id" v-show="expandedProjects.has(project.id)" class="sidebar-subtree">
+            <button
+              v-for="tab in tabs"
+              :key="tab.id"
+              type="button"
+              :class="{ 'active-branch': draft?.id === project.id && selectedTab === tab.id }"
+              :disabled="isWriting"
+              :aria-current="draft?.id === project.id && selectedTab === tab.id ? 'page' : undefined"
+              @click="selectProjectSection(project, tab.id)"
+            >
+              <component :is="tab.icon" :size="14" /><span>{{ tab.label }}</span>
+            </button>
+          </div>
+        </div>
         <p v-if="!projects.length" class="sidebar-placeholder">还没有项目</p>
       </div>
       <div class="sidebar-footer">
@@ -499,10 +604,10 @@ onUnmounted(() => {
             ><component :is="tab.icon" :size="17" />{{ tab.label }}</button>
           </nav>
 
-          <template v-if="selectedTab === 'runs'">
-            <div v-if="selectedRun" class="panel run-detail-panel">
+          <template v-if="selectedTab === 'instances' && selectedRun">
+            <div class="panel run-detail-panel">
               <div class="panel-heading">
-                <button type="button" class="button subtle small" @click="closeRun"><ArrowLeft :size="16" />返回运行记录</button>
+                <button type="button" class="button subtle small" @click="closeRun"><ArrowLeft :size="16" />返回实例历史</button>
                 <span class="mono muted">{{ selectedRun.id.slice(0, 8) }}</span>
               </div>
               <div v-if="pollError" class="notice error" role="alert">
@@ -511,43 +616,53 @@ onUnmounted(() => {
               </div>
               <RunTimeline :run="selectedRun" />
             </div>
-            <section v-else class="panel">
-              <div class="panel-heading">
-                <h2>运行记录</h2>
-                <button type="button" class="button subtle small" :disabled="isHistoryLoading" @click="loadHistory"><RefreshCw :size="17" />刷新</button>
-              </div>
-              <p v-if="!history.length" class="muted compact-empty">{{ isHistoryLoading ? '正在加载记录…' : '尚无运行记录。可从「测试实例」发起第一次运行。' }}</p>
-              <button v-for="run in history" :key="run.id" type="button" class="history-row" @click="selectHistoryRun(run)">
-                <span class="history-icon"><Activity :size="18" /></span>
-                <span><strong>{{ run.instanceName }}</strong><small>{{ formatTime(run.startedAt) }}</small></span>
-                <span class="status-pill" :class="run.status.toLowerCase()">{{ statusLabel[run.status] }}</span>
-                <ArrowRight :size="17" />
-              </button>
-            </section>
           </template>
-
-          <fieldset v-else class="panel studio" :disabled="isWriting">
-            <aside class="item-list">
-              <div class="panel-heading">
-                <h2>{{ tabs.find((tab) => tab.id === selectedTab)?.label }}</h2>
-                <button type="button" class="icon-button add-item" aria-label="添加" @click="addItem"><Plus :size="18" /></button>
+          <section v-else-if="selectedTab === 'instances' && historyInstanceId" class="panel">
+            <div class="panel-heading">
+              <button type="button" class="button subtle small" @click="closeHistory"><ArrowLeft :size="16" />返回实例列表</button>
+              <div class="history-actions">
+                <button type="button" class="button subtle small" :disabled="isHistoryLoading" @click="loadHistory"><RefreshCw :size="16" />刷新</button>
+                <button v-if="historyInstance" type="button" class="button primary small" :disabled="!mayRun" @click="startRun(historyInstance)"><Play :size="15" />运行实例</button>
               </div>
-              <button
-                v-for="item in currentItems"
-                :key="item.id"
-                type="button"
-                :class="{ active: selectedItemId === item.id }"
-                :aria-pressed="selectedItemId === item.id"
-                class="item-button"
-                @click="selectedItemId = item.id; error = ''"
-              >
-                <span v-if="'method' in item" class="method" :class="item.method.toLowerCase()">{{ item.method }}</span>
-                <GitBranch v-else-if="'nodes' in item" :size="16" />
-                <Layers3 v-else :size="16" />
-                <strong>{{ item.name || '未命名' }}</strong>
-              </button>
-              <p v-if="!currentItems.length" class="muted compact-empty">暂无条目</p>
-            </aside>
+            </div>
+            <div class="instance-history-title">
+              <h2>{{ historyTitle }} · 运行历史</h2>
+              <p class="muted">{{ historyInstance ? '查看该实例最近 30 次运行及各节点结果。' : '实例已移除，已保存的运行结果仍可查看。' }}</p>
+            </div>
+            <p v-if="historyError" class="inline-error history-empty" role="alert">{{ historyError }}</p>
+            <p v-else-if="!history.length" class="muted history-empty">
+              {{ isHistoryLoading ? '正在读取运行历史…' : '该实例还没有运行记录。' }}
+            </p>
+            <button v-for="run in history" :key="run.id" type="button" class="history-row" @click="openRunDetails(run)">
+              <span class="history-icon"><Activity :size="18" /></span>
+              <span><strong>{{ formatRunTime(run.startedAt) }}</strong><small>{{ run.steps.length }} 个节点 · {{ run.id.slice(0, 8) }}</small></span>
+              <span class="status-pill" :class="run.status.toLowerCase()">{{ statusLabel[run.status] }}</span>
+              <ArrowRight :size="17" />
+            </button>
+          </section>
+          <template v-else-if="!selectedItemId">
+            <p v-if="selectedTab === 'instances' && latestError" class="notice error" role="alert"><CircleAlert :size="17" />{{ latestError }}</p>
+            <ProjectEntries
+              :project="draft"
+              :tab="selectedTab"
+              :latest-runs="latestRuns"
+              :latest-loading="isLatestLoading"
+              :editable="!isWriting"
+              :runnable="mayRun"
+              :launching-instance-id="launchingInstanceId"
+              @add="addItem"
+              @edit="openEditor"
+              @run="startRun"
+              @history="openHistory"
+              @details="openRunDetails"
+              @refresh="loadLatestRuns"
+            />
+          </template>
+          <fieldset v-else class="panel editor-panel" :disabled="isWriting">
+            <div class="panel-heading editor-nav">
+              <button type="button" class="button subtle small" @click="closeEditor"><ArrowLeft :size="16" />返回{{ currentTab.label }}列表</button>
+              <span v-if="dirty" class="unsaved"><i></i>修改待保存</span>
+            </div>
             <div class="detail">
               <template v-if="activeEndpoint && selectedTab === 'endpoints'">
                 <div class="panel-heading">
@@ -597,15 +712,13 @@ onUnmounted(() => {
                   </section>
                   <div class="instance-run">
                     <div><strong>开始一次测试</strong><p class="muted">{{ dirty ? '保存项目后即可运行当前配置。' : '按用例定义的顺序运行，实时查看每个节点的状态。' }}</p></div>
-                    <button type="button" class="button primary" :disabled="!mayRun" @click="startRun(activeInstance)"><Play :size="17" />{{ isRunning ? '正在启动…' : '运行实例' }}</button>
+                    <button type="button" class="button primary" :disabled="!mayRun" @click="startRun(activeInstance)"><Play :size="17" />{{ launchingInstanceId === activeInstance.id ? '正在启动…' : '运行实例' }}</button>
                   </div>
                 </div>
               </template>
               <div v-else class="empty-panel">
-                <component :is="tabs.find((tab) => tab.id === selectedTab)?.icon" :size="30" />
-                <h2>添加第一项</h2>
-                <p class="muted">{{ selectedTab === 'instances' && !draft.testCases.length ? '先到「测试用例」定义调用链，再创建实例。' : '从左侧添加或选择现有条目。' }}</p>
-                <button type="button" class="button" @click="addItem"><Plus :size="17" />添加</button>
+                <h2>当前条目不存在</h2>
+                <button type="button" class="button" @click="closeEditor"><ArrowLeft :size="16" />返回列表</button>
               </div>
             </div>
           </fieldset>

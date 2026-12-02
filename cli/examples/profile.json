@@ -1,0 +1,9 @@
+{
+  "id": "cli-profile",
+  "name": "核对示例资料",
+  "method": "GET",
+  "path": "/api/demo/profile/${profileId}",
+  "headers": {
+    "X-Unused": "removed-before-send"
+  }
+}

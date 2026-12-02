@@ -3,12 +3,17 @@ package dev.parasol;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import dev.parasol.model.RunModels.Run;
+import dev.parasol.model.RunModels.Status;
+import dev.parasol.store.WorkbenchStore;
 import jakarta.annotation.Resource;
 import java.io.IOException;
 import java.net.ServerSocket;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.client.TestRestTemplate;
@@ -30,6 +35,9 @@ class WorkbenchIntegrationTest {
 
     @Resource
     private TestRestTemplate testRestTemplate;
+
+    @Resource
+    private WorkbenchStore workbenchStore;
 
     /**
      * 将本测试的 HTTP 端口、允许的目标和临时数据库设置为同一隔离环境。
@@ -86,6 +94,53 @@ class WorkbenchIntegrationTest {
         // 查询历史从数据库读到同一运行，而不是客户端临时合成状态。
         JsonNode history = request(HttpMethod.GET, projectPath + "/runs", null).getBody();
         assertThat(history.get(0).get("id")).isEqualTo(run.get("id"));
+    }
+
+    /**
+     * 实例历史按项目隔离，最新摘要每个实例一条，并保留移除的实例历史。
+     */
+    @Test
+    void historiesGroupByProjectAndInstance() {
+        // 创建两个真实项目；相同实例 ID 在不同项目里允许复用。
+        String firstId = request(HttpMethod.POST, "/api/projects", Map.of("name", "实例历史甲"))
+            .getBody().get("id").asText();
+        String otherId = request(HttpMethod.POST, "/api/projects", Map.of("name", "实例历史乙"))
+            .getBody().get("id").asText();
+
+        // 直接注入已保存快照，以确定时间顺序并覆盖已移除配置的情况。
+        Run old = savedRun(firstId, "shared", "2026-11-01T00:00:00.000Z");
+        Run newest = savedRun(firstId, "shared", "2026-11-03T00:00:00.000Z");
+        Run removed = savedRun(firstId, "removed", "2026-11-02T00:00:00.000Z");
+        savedRun(otherId, "shared", "2026-11-04T00:00:00.000Z");
+
+        // 验证首页摘要不返回同实例的较老记录，也不泄露别的项目。
+        String root = "/api/projects/" + firstId + "/instances";
+        JsonNode latest = request(HttpMethod.GET, root + "/latest-runs", null).getBody();
+        assertThat(latest.size()).isEqualTo(2);
+        assertThat(latest.get(0).get("id").asText()).isEqualTo(newest.id());
+        assertThat(latest.get(1).get("id").asText()).isEqualTo(removed.id());
+
+        // 同一实例历史只列本实例；已移除的配置仍可查看其报告。
+        JsonNode ownRuns = request(HttpMethod.GET, root + "/shared/runs", null).getBody();
+        assertThat(ownRuns.size()).isEqualTo(2);
+        assertThat(ownRuns.get(1).get("id").asText()).isEqualTo(old.id());
+        JsonNode removedRuns = request(HttpMethod.GET, root + "/removed/runs", null).getBody();
+        assertThat(removedRuns.get(0).get("id").asText()).isEqualTo(removed.id());
+    }
+
+    /**
+     * 为实例列表测试插入真实数据库记录，不执行任何 HTTP 目标。
+     * @param projectId 通过项目接口创建的项目
+     * @param instanceId 用于验证分组的稳定 ID
+     * @param startedAt 测试指定的开始时间
+     * @return 可与列表结果比较的已保存记录
+     */
+    private Run savedRun(String projectId, String instanceId, String startedAt) {
+        // 不依赖当前实例仍存在，记录保留运行当时的名称。
+        Run run = new Run(UUID.randomUUID().toString(), projectId, instanceId, instanceId,
+            Status.SUCCEEDED, startedAt, startedAt, List.of(), null);
+        workbenchStore.insertRun(run);
+        return run;
     }
 
     /**

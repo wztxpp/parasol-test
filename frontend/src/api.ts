@@ -38,7 +38,9 @@ export const api = {
   createProject: (name: string) => request<Project>('/projects', 'POST', { name }),
   createDemo: () => request<Project>('/demo', 'POST'),
   saveProject: (project: Project) => request<Project>('/projects/' + project.id, 'PUT', project),
-  runs: (projectId: string) => request<Run[]>(`/projects/${projectId}/runs`),
+  latestRuns: (projectId: string) => request<Run[]>(`/projects/${projectId}/instances/latest-runs`),
+  instanceRuns: (projectId: string, instanceId: string) =>
+    request<Run[]>(`/projects/${projectId}/instances/${instanceId}/runs`),
   startRun: (projectId: string, instanceId: string) =>
     request<Run>(`/projects/${projectId}/instances/${instanceId}/runs`, 'POST'),
   run: (projectId: string, runId: string, signal: AbortSignal) =>

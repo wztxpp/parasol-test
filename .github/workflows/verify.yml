@@ -45,5 +45,7 @@ jobs:
       - name: Build Vue
         run: npm ci && npm run build
         working-directory: frontend
+      - name: Test the CLI
+        run: node --test cli/parasol.test.mjs
       - name: Run tests with MySQL and package
         run: mvn -B -ntp -f backend/pom.xml verify

@@ -112,6 +112,31 @@ public class WorkbenchController {
     }
 
     /**
+     * 实例列表一次获取当前项目所有实例的最近运行；未运行的实例由列表显示为空状态。
+     * @param id 路由指定的项目
+     * @return 每个已运行实例的最新快照，含已删除实例的历史摘要
+     */
+    @GetMapping("/{id}/instances/latest-runs")
+    public List<Run> latestInstanceRuns(@PathVariable String id) {
+        // 先确认项目存在，再按项目读取各实例自己的最新运行。
+        requireProject(id);
+        return workbenchStore.latestInstanceRuns(id);
+    }
+
+    /**
+     * 从实例行打开其历史，允许查询同一项目里已删除实例的历史。
+     * @param id 路由指定的项目
+     * @param instanceId 实例行对应的稳定 ID
+     * @return 当前实例的最近三十次运行；没有历史时为空
+     */
+    @GetMapping("/{id}/instances/{instanceId}/runs")
+    public List<Run> recentInstanceRuns(@PathVariable String id, @PathVariable String instanceId) {
+        // 不要求当前项目仍保存实例定义，否则无法回看被移除配置的运行。
+        requireProject(id);
+        return workbenchStore.recentInstanceRuns(id, instanceId);
+    }
+
+    /**
      * 运行界面按当前项目和运行 ID 轮询完整状态。
      * @param id 项目范围
      * @param runId 排队时收到的运行 ID
